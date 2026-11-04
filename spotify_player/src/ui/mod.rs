@@ -41,7 +41,15 @@ impl std::io::Write for FrameWriter {
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        const NO_OPS: [&[u8]; 3] = [b"\x1b[m", b"\x1b[0m", b"\x1b[?25l"];
+        // colour resets are what ratatui-crossterm ends every draw with
+        const NO_OPS: [&[u8]; 6] = [
+            b"\x1b[39m",
+            b"\x1b[49m",
+            b"\x1b[59m",
+            b"\x1b[m",
+            b"\x1b[0m",
+            b"\x1b[?25l",
+        ];
         let mut rest = self.frame.as_slice();
         while let Some(op) = NO_OPS.iter().find(|op| rest.starts_with(op)) {
             rest = &rest[op.len()..];
@@ -78,6 +86,8 @@ pub fn run(state: &SharedState, mut terminal: Terminal) -> Result<()> {
             let mut ui = state.ui.lock();
             if !ui.is_running {
                 clean_up(terminal).context("clean up UI resources")?;
+                #[cfg(target_os = "windows")]
+                crate::own_window::print_setup_hint_once(&config::get_config().cache_folder);
                 std::process::exit(0);
             }
 
@@ -247,6 +257,7 @@ fn render_main_layout(
         PageType::CommandHelp => page::render_commands_help_page(frame, ui, rect),
         PageType::Logs => page::render_logs_page(frame, state, ui, rect),
         PageType::TopArtists => page::render_top_artists_page(is_active, frame, state, ui, rect),
+        PageType::Friends => page::render_friends_page(is_active, frame, state, ui, rect),
     }
 }
 
