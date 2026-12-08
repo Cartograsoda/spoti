@@ -22,3 +22,8 @@ cast_precision_loss = { level = "allow", priority = 20 }
 missing_errors_doc = { level = "allow", priority = 20 }
 similar_names = { level = "allow", priority = 20 }
 too_many_lines = { level = "allow", priority = 20 }
+
+# rspotify-model 0.16.1 with episodes' deprecated `language` field made optional, since Spotify
+# no longer sends it. Drop this once an rspotify release fixes it.
+[patch.crates-io]
+rspotify-model = { path = "patches/rspotify-model" }

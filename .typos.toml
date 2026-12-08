@@ -5,3 +5,6 @@ Iterm = "Iterm"
 typ = "typ"
 ratatui = "ratatui"
 Skool = "Skool"
+[files]
+# Vendored third-party crate kept as published
+extend-exclude = ["patches/"]
