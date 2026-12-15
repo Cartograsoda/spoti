@@ -657,17 +657,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn current_user_playlists_uses_ncspot_without_calling_primary() {
+    async fn restricted_get_uses_ncspot_without_calling_primary() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
-            .and(path("/v1/me/playlists"))
+            .and(path("/v1/browse/categories"))
             .and(header("authorization", "Bearer primary-token"))
             .respond_with(ResponseTemplate::new(200).set_body_string("primary"))
             .expect(0)
             .mount(&server)
             .await;
         Mock::given(method("GET"))
-            .and(path("/v1/me/playlists"))
+            .and(path("/v1/browse/categories"))
             .and(header("authorization", "Bearer fallback-token"))
             .respond_with(ResponseTemplate::new(200).set_body_string("ncspot"))
             .expect(1)
@@ -680,7 +680,10 @@ mod tests {
         );
 
         assert_eq!(
-            client.api_get("me/playlists", &Query::new()).await.unwrap(),
+            client
+                .api_get("browse/categories", &Query::new())
+                .await
+                .unwrap(),
             "ncspot"
         );
     }
