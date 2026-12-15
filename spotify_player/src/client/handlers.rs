@@ -35,7 +35,20 @@ pub async fn start_client_handler(
     client: &super::AppClient,
     client_sub: &flume::Receiver<ClientRequest>,
 ) {
+    let context_requests = super::context_requests::ContextRequests::default();
     while let Ok(request) = client_sub.recv_async().await {
+        // one load per page at a time, waiting longer after each failure, so a slow or rate
+        // limited page isn't requested again every few seconds; track lists are explicit
+        // user actions and always go through
+        let mut context_request = match &request {
+            ClientRequest::GetContext(id) if !matches!(id, ContextId::Tracks(_)) => {
+                let Some(guard) = context_requests.begin(id.uri()) else {
+                    continue;
+                };
+                Some(guard)
+            }
+            _ => None,
+        };
         let state = state.clone();
         let client = client.clone();
         let span = tracing::info_span!("client_request", request = ?request);
@@ -58,6 +71,9 @@ pub async fn start_client_handler(
                             .unwrap_or_default();
                         Err(anyhow::anyhow!("crashed: {reason}"))
                     });
+                if let Some(guard) = context_request.as_mut() {
+                    guard.complete(result.is_ok());
+                }
                 // page loads are background requests, so only show them when they fail
                 let status_id = status_id.or_else(|| {
                     (is_context && result.is_err())

@@ -29,6 +29,7 @@ use parking_lot::Mutex;
 use rspotify::model::LibraryId;
 use rspotify::{http::Query, prelude::*};
 
+mod context_requests;
 mod handlers;
 mod middleware;
 pub use middleware::RATE_LIMITED_UNTIL;
