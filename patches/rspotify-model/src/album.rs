@@ -50,9 +50,12 @@ pub struct FullAlbum {
         note = "Spotify has removed this field. See https://github.com/ramsayleung/rspotify/issues/550"
     )]
     pub available_markets: Option<Vec<String>>,
+    #[serde(default)]
     pub copyrights: Vec<Copyright>,
+    #[serde(default)]
     pub external_ids: HashMap<String, String>,
     pub external_urls: HashMap<String, String>,
+    #[serde(default)]
     pub genres: Vec<String>,
     pub href: String,
     pub id: AlbumId<'static>,

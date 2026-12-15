@@ -149,13 +149,23 @@ fn execute_player_event_hook_command(
     Ok(())
 }
 
-/// Create a new streaming connection
-pub async fn new_connection(
+/// The integrated player and its volume control.
+///
+/// Both outlive a connection to Spotify: when the connection drops, the song keeps playing
+/// from what is already downloaded while a new connection is made, as librespot's own
+/// binary does.
+#[derive(Clone)]
+pub struct AudioPlayer {
+    player: Arc<player::Player>,
+    mixer: Arc<mixer::softmixer::SoftMixer>,
+}
+
+/// Create the integrated player. Reconnects reuse it through [`new_connection`].
+pub fn new_player(
     client: AppClient,
     state: SharedState,
     session: Session,
-    creds: Credentials,
-) -> anyhow::Result<Spirc> {
+) -> anyhow::Result<AudioPlayer> {
     let configs = config::get_config();
     let device = &configs.app_config.device;
 
@@ -163,20 +173,6 @@ pub async fn new_connection(
     // while a percentage volume value (from 0 to 100) is used for the device configuration.
     // So we need to convert from one format to another
     let volume = (f64::from(std::cmp::min(device.volume, 100_u8)) / 100.0 * 65535.0).round() as u16;
-
-    let connect_config = ConnectConfig {
-        name: device.name.clone(),
-        device_type: device.device_type.parse::<DeviceType>().unwrap_or_default(),
-        initial_volume: volume,
-
-        // non-configurable fields, use default values.
-        // We may allow users to configure these fields in a future release
-        is_group: false,
-        disable_volume: false,
-        volume_steps: 64,
-    };
-
-    tracing::info!("Application's connect configurations: {:?}", connect_config);
 
     let mixer = Arc::new(
         mixer::softmixer::SoftMixer::open(MixerConfig::default()).context("opening softmixer")?,
@@ -196,7 +192,6 @@ pub async fn new_connection(
     };
 
     // librespot only reads 5s ahead, so a short network stall cuts playback off.
-    // Fails harmlessly when a reconnect has already set it.
     let _ = AudioFetchParams::set(AudioFetchParams {
         read_ahead_during_playback: std::time::Duration::from_secs(20),
         ..Default::default()
@@ -213,7 +208,7 @@ pub async fn new_connection(
         let vis_bands = state.vis_bands.as_ref().map(Arc::clone);
         player::Player::new(
             player_config,
-            session.clone(),
+            session,
             mixer.get_soft_volume(),
             move || -> Box<dyn Sink> {
                 // librespot's rodio sink stays on the device that was default at
@@ -243,7 +238,7 @@ pub async fn new_connection(
     let pause_on_startup =
         configs.app_config.pause_on_startup && IS_FIRST_CONNECTION.swap(false, Ordering::SeqCst);
 
-    let player_event_task = tokio::task::spawn({
+    tokio::task::spawn({
         let mut channel = player.get_player_event_channel();
         async move {
             let mut pause_armed = pause_on_startup;
@@ -321,20 +316,47 @@ pub async fn new_connection(
         }
     });
 
+    Ok(AudioPlayer { player, mixer })
+}
+
+/// Connect the integrated player to Spotify as a Connect device over `session`.
+///
+/// Returns the device's controls and the task running it, which ends when the connection does.
+pub async fn new_connection(
+    audio: &AudioPlayer,
+    session: Session,
+    creds: Credentials,
+) -> anyhow::Result<(Spirc, tokio::task::JoinHandle<()>)> {
+    let device = &config::get_config().app_config.device;
+    let connect_config = ConnectConfig {
+        name: device.name.clone(),
+        device_type: device.device_type.parse::<DeviceType>().unwrap_or_default(),
+        // after a reconnect, keep the volume the user has set since
+        initial_volume: audio.mixer.volume(),
+
+        // non-configurable fields, use default values.
+        // We may allow users to configure these fields in a future release
+        is_group: false,
+        disable_volume: false,
+        volume_steps: 64,
+    };
+
+    tracing::info!("Application's connect configurations: {:?}", connect_config);
     tracing::info!("Starting an integrated Spotify player using librespot's spirc protocol");
 
-    let (spirc, spirc_task) = Spirc::new(connect_config, session, creds, player, mixer)
-        .await
-        .context("initialize spirc")?;
-
-    tokio::task::spawn(async move {
-        tokio::select! {
-            () = spirc_task => {},
-            _ = player_event_task => {}
-        }
-    });
+    audio.player.set_session(session.clone());
+    let (spirc, spirc_task) = Spirc::new(
+        connect_config,
+        session,
+        creds,
+        audio.player.clone(),
+        audio.mixer.clone(),
+    )
+    .await
+    .context("initialize spirc")?;
+    let spirc_task = tokio::task::spawn(spirc_task);
 
     tracing::info!("New streaming connection has been established!");
 
-    Ok(spirc)
+    Ok((spirc, spirc_task))
 }

@@ -491,6 +491,10 @@ impl AppConfig {
     }
 
     pub fn session_config(&self) -> SessionConfig {
+        // One device id for the whole run: a reconnect then comes back as the same device,
+        // instead of leaving Spotify pointing at a dead one that it still thinks is playing.
+        static DEVICE_ID: OnceLock<String> = OnceLock::new();
+
         let proxy = self
             .proxy
             .as_ref()
@@ -501,12 +505,14 @@ impl AppConfig {
                 }
                 Ok(url) => Some(url),
             });
+        let defaults = SessionConfig::default();
         SessionConfig {
             proxy,
             ap_port: self.ap_port,
             client_id: SPOTIFY_CLIENT_ID.to_string(),
             autoplay: Some(self.device.autoplay),
-            ..Default::default()
+            device_id: DEVICE_ID.get_or_init(|| defaults.device_id.clone()).clone(),
+            ..defaults
         }
     }
 

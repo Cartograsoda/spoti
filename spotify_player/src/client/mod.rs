@@ -84,6 +84,78 @@ pub struct AppClient {
     api_client: WebApiClient,
     #[cfg(feature = "streaming")]
     stream_conn: Arc<Mutex<Option<librespot_connect::Spirc>>>,
+    /// The task running `stream_conn`, which ends when its connection does
+    #[cfg(feature = "streaming")]
+    stream_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    /// The integrated player, kept across connections so a dropped one doesn't stop the music
+    #[cfg(feature = "streaming")]
+    audio_player: Arc<Mutex<Option<crate::streaming::AudioPlayer>>>,
+    /// The track list last started on the integrated player, to pick it up again after a
+    /// reconnect. Spotify can't give it back: it has no context to look such a list up by.
+    #[cfg(feature = "streaming")]
+    last_track_list: Arc<Mutex<Option<Vec<rspotify::model::PlayableId<'static>>>>>,
+}
+
+/// What the integrated player was playing when its connection dropped
+#[cfg(feature = "streaming")]
+struct ResumePoint {
+    playback: Playback,
+    position_ms: u32,
+    is_playing: bool,
+    shuffle: bool,
+    repeat: rspotify::model::RepeatState,
+}
+
+/// How to start a playback on the integrated player
+#[cfg(feature = "streaming")]
+struct IntegratedLoad {
+    shuffle: bool,
+    repeat: rspotify::model::RepeatState,
+    seek_to: u32,
+    start_playing: bool,
+}
+
+/// The Spotify Connect device id of this running instance's integrated player
+#[cfg(feature = "streaming")]
+fn integrated_device_id() -> String {
+    config::get_config().app_config.session_config().device_id
+}
+
+/// The librespot request that starts `playback`, or `None` if librespot can't load it
+#[cfg(feature = "streaming")]
+fn integrated_load_request(
+    playback: &Playback,
+    options: &IntegratedLoad,
+) -> Option<librespot_connect::LoadRequest> {
+    use librespot_connect::{
+        LoadContextOptions, LoadRequest, LoadRequestOptions, Options, PlayingTrack,
+    };
+    use rspotify::model::{Offset, RepeatState};
+
+    let request_options = |offset: &Option<Offset>| LoadRequestOptions {
+        start_playing: options.start_playing,
+        seek_to: options.seek_to,
+        context_options: Some(LoadContextOptions::Options(Options {
+            shuffle: options.shuffle,
+            repeat: options.repeat == RepeatState::Context,
+            repeat_track: options.repeat == RepeatState::Track,
+        })),
+        playing_track: match offset {
+            Some(Offset::Uri(uri)) => Some(PlayingTrack::Uri(uri.clone())),
+            _ => None,
+        },
+    };
+    match playback {
+        Playback::Context(ContextId::Tracks(_), _) => None,
+        Playback::Context(id, offset) => Some(LoadRequest::from_context_uri(
+            id.uri(),
+            request_options(offset),
+        )),
+        Playback::URIs(ids, offset) => Some(LoadRequest::from_tracks(
+            ids.iter().map(Id::uri).collect(),
+            request_options(offset),
+        )),
+    }
 }
 
 impl Deref for AppClient {
@@ -186,6 +258,12 @@ impl AppClient {
 
             #[cfg(feature = "streaming")]
             stream_conn: Arc::new(Mutex::new(None)),
+            #[cfg(feature = "streaming")]
+            stream_task: Arc::new(Mutex::new(None)),
+            #[cfg(feature = "streaming")]
+            audio_player: Arc::new(Mutex::new(None)),
+            #[cfg(feature = "streaming")]
+            last_track_list: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -204,14 +282,35 @@ impl AppClient {
                 // a retry logic is implemented to ensure the application's state is properly initialized
                 let max_retries = 3;
                 for i in 0..max_retries {
+                    // give Spotify a moment to list a device that has just connected
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+
                     if let Err(err) = client.retrieve_current_playback(&state, false).await {
                         tracing::error!("Failed to retrieve current playback: {err:#}");
                         return;
                     }
 
-                    // if playback exists, don't connect to a new device
-                    if state.player.read().playback.is_some() {
-                        continue;
+                    // If another device is playing, leave it be. A playback on this app's own
+                    // device is left over from a connection that dropped: the new one isn't
+                    // active until told to be.
+                    let playing_device = state
+                        .player
+                        .read()
+                        .playback
+                        .as_ref()
+                        .map(|p| p.device.id.clone());
+                    if let Some(device_id) = playing_device {
+                        if !client.is_integrated_device(&state, device_id.as_deref()) {
+                            tracing::info!("Playback already exists, skipping device connection.");
+                            continue;
+                        }
+                        #[cfg(feature = "streaming")]
+                        if let Err(err) = client.activate_integrated_player() {
+                            tracing::warn!("Failed to activate the integrated player: {err:#}");
+                        }
+                        state.player.write().buffered_playback = None;
+                        client.update_playback_non_blocking(&state);
+                        break;
                     }
 
                     let id = match client.find_available_device(&state).await {
@@ -250,11 +349,129 @@ impl AppClient {
                             break;
                         }
                     }
-
-                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
                 }
             }
         });
+    }
+
+    /// Whether `device_id` is the integrated player of this running instance
+    #[allow(clippy::unused_self)]
+    fn is_integrated_device(&self, state: &SharedState, device_id: Option<&str>) -> bool {
+        #[cfg(feature = "streaming")]
+        {
+            state.is_streaming_enabled() && device_id.is_some_and(|id| id == integrated_device_id())
+        }
+        #[cfg(not(feature = "streaming"))]
+        {
+            let _ = (state, device_id);
+            false
+        }
+    }
+
+    /// Make the integrated player the active device, without going through the Web API
+    #[cfg(feature = "streaming")]
+    fn activate_integrated_player(&self) -> Result<()> {
+        let conn = self.stream_conn.lock();
+        let spirc = conn.as_ref().context("no integrated player")?;
+        spirc.activate()?;
+        Ok(())
+    }
+
+    /// Start `playback` on the integrated player directly, rather than asking Spotify's Web API
+    /// to start it there.
+    ///
+    /// A track list started through the Web API makes librespot look up a context Spotify can't
+    /// resolve, so it fails with 403. Loading it here also skips the Web API's rate limit.
+    /// Returns `false` if `playback` can't be loaded this way.
+    #[cfg(feature = "streaming")]
+    fn load_on_integrated_player(
+        &self,
+        playback: &Playback,
+        options: &IntegratedLoad,
+    ) -> Result<bool> {
+        let Some(load) = integrated_load_request(playback, options) else {
+            return Ok(false);
+        };
+        let conn = self.stream_conn.lock();
+        let Some(spirc) = conn.as_ref() else {
+            return Ok(false);
+        };
+        // librespot ignores a load unless this device is the active one. Commands run in
+        // order, and activating an active device does nothing.
+        spirc.activate()?;
+        spirc.load(load)?;
+        *self.last_track_list.lock() = match playback {
+            Playback::URIs(ids, _) => Some(ids.clone()),
+            Playback::Context(..) => None,
+        };
+        Ok(true)
+    }
+
+    /// What the integrated player is playing, if it is the playing device
+    #[cfg(feature = "streaming")]
+    fn resume_point(&self, state: &SharedState) -> Option<ResumePoint> {
+        let player = state.player.read();
+        let buffered = player.buffered_playback.as_ref()?;
+        if !self.is_integrated_device(state, buffered.device_id.as_deref()) {
+            return None;
+        }
+        let current = match player.currently_playing()? {
+            rspotify::model::PlayableItem::Track(track) => {
+                rspotify::model::PlayableId::Track(track.id.clone()?)
+            }
+            rspotify::model::PlayableItem::Episode(episode) => {
+                rspotify::model::PlayableId::Episode(episode.id.clone())
+            }
+            rspotify::model::PlayableItem::Unknown(_) => return None,
+        };
+        let offset = Some(rspotify::model::Offset::Uri(current.uri()));
+        let track_list = self.last_track_list.lock().clone();
+        let playback = match (track_list, player.playing_context_id()) {
+            (Some(ids), _) if ids.contains(&current) => Playback::URIs(ids, offset),
+            (_, Some(id)) if !matches!(id, ContextId::Tracks(_)) => Playback::Context(id, offset),
+            _ => Playback::URIs(vec![current], None),
+        };
+        let position_ms = player
+            .playback_progress()
+            .and_then(|progress| u32::try_from(progress.num_milliseconds()).ok())
+            .unwrap_or_default();
+        Some(ResumePoint {
+            playback,
+            position_ms,
+            is_playing: buffered.is_playing,
+            shuffle: buffered.shuffle_state,
+            repeat: buffered.repeat_state,
+        })
+    }
+
+    /// Pick up on a new connection what the integrated player was playing on the old one.
+    ///
+    /// The player itself kept going, so loading the same song again only lines up the
+    /// position; the rest of the list comes back too.
+    #[cfg(feature = "streaming")]
+    fn resume_on_integrated_player(&self, state: &SharedState, point: &ResumePoint) {
+        let options = IntegratedLoad {
+            shuffle: point.shuffle,
+            repeat: point.repeat,
+            seek_to: point.position_ms,
+            start_playing: point.is_playing,
+        };
+        match self.load_on_integrated_player(&point.playback, &options) {
+            Ok(true) => {
+                tracing::info!(
+                    position_ms = point.position_ms,
+                    is_playing = point.is_playing,
+                    "Picked up the playback on the new connection"
+                );
+                state.player.write().buffered_playback = None;
+                self.update_playback_non_blocking(state);
+            }
+            Ok(false) => self.initialize_playback(state, point.is_playing),
+            Err(err) => {
+                tracing::warn!("Failed to pick up the playback on the new connection: {err:#}");
+                self.initialize_playback(state, point.is_playing);
+            }
+        }
     }
 
     /// Create a new client session
@@ -271,10 +488,14 @@ impl AppClient {
                 .as_ref()
                 .is_some_and(|p| p.is_playing)
         });
+        #[cfg(feature = "streaming")]
+        let resume_point = state.and_then(|state| self.resume_point(state));
 
         let session = self.auth_config.session();
         let creds = auth::get_creds(&self.auth_config, reauth, true).context("get credentials")?;
-        self.spotify.set_session(session.clone()).await;
+        if let Some(old_session) = self.spotify.set_session(session.clone()).await {
+            old_session.shutdown();
+        }
 
         #[allow(unused_mut)]
         let mut connected = false;
@@ -306,6 +527,11 @@ impl AppClient {
         if let Some(state) = state {
             // reset the application's caches
             state.data.write().caches = MemoryCaches::new();
+            #[cfg(feature = "streaming")]
+            if let Some(point) = resume_point {
+                self.resume_on_integrated_player(state, &point);
+                return Ok(());
+            }
             self.initialize_playback(state, was_playing);
         }
 
@@ -331,16 +557,28 @@ impl AppClient {
         session: librespot_core::Session,
         creds: librespot_core::authentication::Credentials,
     ) -> Result<()> {
-        let new_conn =
-            crate::streaming::new_connection(self.clone(), state, session, creds).await?;
-        let mut stream_conn = self.stream_conn.lock();
-        // shutdown old streaming connection and replace it with a new connection
-        if let Some(conn) = stream_conn.as_ref() {
-            if let Err(err) = conn.shutdown() {
-                log::error!("Failed to shutdown old streaming connection: {err:#}");
-            }
+        // Stop the old connection's task rather than sending it librespot's shutdown command:
+        // that command pauses the player, which the new connection takes over. Stopping it
+        // also keeps it from removing the device from Spotify after the new connection, which
+        // has the same device id, has registered it.
+        *self.stream_conn.lock() = None;
+        let old_task = self.stream_task.lock().take();
+        if let Some(task) = old_task {
+            task.abort();
+            let _ = task.await;
         }
-        *stream_conn = Some(new_conn);
+
+        let existing = self.audio_player.lock().clone();
+        let audio = if let Some(audio) = existing {
+            audio
+        } else {
+            let audio = crate::streaming::new_player(self.clone(), state, session.clone())?;
+            *self.audio_player.lock() = Some(audio.clone());
+            audio
+        };
+        let (spirc, task) = crate::streaming::new_connection(&audio, session, creds).await?;
+        *self.stream_conn.lock() = Some(spirc);
+        *self.stream_task.lock() = Some(task);
         Ok(())
     }
 
@@ -366,22 +604,33 @@ impl AppClient {
     /// This skips the Web API, so these commands don't count towards Spotify's rate limit.
     /// Returns `false` if the request must go through the Web API instead.
     #[cfg(feature = "streaming")]
-    async fn handle_local_player_request(
+    fn handle_local_player_request(
         &self,
         request: &PlayerRequest,
         playback: &mut PlaybackMetadata,
     ) -> Result<bool> {
-        use librespot_connect::{
-            LoadContextOptions, LoadRequest, LoadRequestOptions, Options, PlayingTrack,
-        };
         use rspotify::model::RepeatState;
 
-        let Some(device_id) = playback.device_id.clone() else {
-            return Ok(false);
-        };
         let has_conn = self.stream_conn.lock().is_some();
-        if !has_conn || self.spotify.session().await.device_id() != device_id {
+        if !has_conn || playback.device_id.as_deref() != Some(integrated_device_id().as_str()) {
             return Ok(false);
+        }
+        if let PlayerRequest::StartPlayback(p, shuffle) = request {
+            if let Some(shuffle) = shuffle {
+                playback.shuffle_state = *shuffle;
+            }
+            let options = IntegratedLoad {
+                shuffle: playback.shuffle_state,
+                repeat: playback.repeat_state,
+                seek_to: 0,
+                start_playing: true,
+            };
+            if !self.load_on_integrated_player(p, &options)? {
+                return Ok(false);
+            }
+            playback.is_playing = true;
+            tracing::info!("Handled {request:?} with the integrated player");
+            return Ok(true);
         }
         let conn = self.stream_conn.lock();
         let Some(spirc) = conn.as_ref() else {
@@ -443,38 +692,9 @@ impl AppClient {
                     spirc.set_volume(to_librespot_volume(volume))
                 }
             },
-            PlayerRequest::StartPlayback(p, shuffle) => {
-                if let Some(shuffle) = shuffle {
-                    playback.shuffle_state = *shuffle;
-                }
-                let options = |offset: &Option<rspotify::model::Offset>| LoadRequestOptions {
-                    start_playing: true,
-                    seek_to: 0,
-                    context_options: Some(LoadContextOptions::Options(Options {
-                        shuffle: playback.shuffle_state,
-                        repeat: playback.repeat_state == RepeatState::Context,
-                        repeat_track: playback.repeat_state == RepeatState::Track,
-                    })),
-                    playing_track: match offset {
-                        Some(rspotify::model::Offset::Uri(uri)) => {
-                            Some(PlayingTrack::Uri(uri.clone()))
-                        }
-                        _ => None,
-                    },
-                };
-                let load = match p {
-                    Playback::Context(ContextId::Tracks(_), _) => return Ok(false),
-                    Playback::Context(id, offset) => {
-                        LoadRequest::from_context_uri(id.uri(), options(offset))
-                    }
-                    Playback::URIs(ids, offset) => {
-                        LoadRequest::from_tracks(ids.iter().map(Id::uri).collect(), options(offset))
-                    }
-                };
-                playback.is_playing = true;
-                spirc.load(load)
+            PlayerRequest::StartPlayback(..) | PlayerRequest::TransferPlayback(..) => {
+                return Ok(false)
             }
-            PlayerRequest::TransferPlayback(..) => return Ok(false),
         };
         result.map_err(|err| anyhow::anyhow!("integrated player: {err}"))?;
         tracing::info!("Handled {request:?} with the integrated player");
@@ -511,7 +731,7 @@ impl AppClient {
 
         #[cfg(feature = "streaming")]
         if let Some(playback) = playback.as_mut() {
-            if self.handle_local_player_request(&request, playback).await? {
+            if self.handle_local_player_request(&request, playback)? {
                 return Ok(Some(playback.clone()));
             }
         }
@@ -521,16 +741,20 @@ impl AppClient {
             if let (Some(shuffle), Some(playback)) = (shuffle, playback.as_mut()) {
                 playback.shuffle_state = shuffle;
             }
-            #[allow(unused_mut)]
-            let mut device_id = playback.as_ref().and_then(|p| p.device_id.clone());
-            // Before anything has played, Spotify has no active device and answers 404 unless it's
-            // told where to play (and the 404 sends the request on to the rate limited ncspot
-            // client), so play on this instance's own player
+            let device_id = playback.as_ref().and_then(|p| p.device_id.clone());
+            // Before anything has played, Spotify has no active device and the Web API answers
+            // 404, or 403 for a track list, so play on this instance's own player directly
             #[cfg(feature = "streaming")]
             if device_id.is_none() {
-                let has_conn = self.stream_conn.lock().is_some();
-                if has_conn {
-                    device_id = Some(self.spotify.session().await.device_id().to_string());
+                let options = IntegratedLoad {
+                    shuffle: shuffle.unwrap_or_default(),
+                    repeat: rspotify::model::RepeatState::Off,
+                    seek_to: 0,
+                    start_playing: true,
+                };
+                if self.load_on_integrated_player(&p, &options)? {
+                    tracing::info!("Started a playback on the integrated player");
+                    return Ok(None);
                 }
             }
             let device_id = device_id.as_deref();
@@ -1381,6 +1605,29 @@ impl AppClient {
         }
 
         let session = self.spotify.session().await;
+        let parse = |payload: &[u8]| -> Result<Vec<TrackId<'static>>> {
+            Ok(serde_json::from_slice::<RadioStationResponse>(payload)?
+                .tracks
+                .into_iter()
+                .filter_map(|t| TrackId::from_id(t.original_gid).ok())
+                .collect())
+        };
+
+        // Spotify's HTTPS API first: the older protocol below is on its way out
+        if let Some(seed) = seed_uri.strip_prefix("spotify:") {
+            let station_uri = format!("spotify:station:{seed}");
+            match session
+                .spclient()
+                .get_apollo_station("stations", &station_uri, None, Vec::new(), false)
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|payload| parse(&payload))
+            {
+                Ok(ids) if !ids.is_empty() => return Ok(ids),
+                Ok(_) => tracing::warn!("Got an empty radio for {seed_uri}"),
+                Err(err) => tracing::warn!("Failed to get radio for {seed_uri}: {err:#}"),
+            }
+        }
 
         // Get an autoplay URI from the seed URI.
         // The return URI is a Spotify station's URI
@@ -1413,13 +1660,7 @@ impl AppClient {
         }
 
         // Parse a list consisting of IDs of tracks inside the radio station
-        Ok(
-            serde_json::from_slice::<RadioStationResponse>(&response.payload[0])?
-                .tracks
-                .into_iter()
-                .filter_map(|t| TrackId::from_id(t.original_gid).ok())
-                .collect(),
-        )
+        parse(&response.payload[0])
     }
 
     /// Get recommendation (radio) tracks based on a seed
@@ -1862,29 +2103,11 @@ impl AppClient {
             .context("get artist")?
             .into();
 
-        #[allow(deprecated)]
-        let top_tracks = self
-            .artist_top_tracks(artist_id.as_ref(), Some(rspotify::model::Market::FromToken))
-            .await
-            .context("get artist's top tracks")?
-            .into_iter()
-            .filter_map(Track::try_from_full_track)
-            .collect::<Vec<_>>();
-
-        #[allow(deprecated)]
-        let related_artists = self
-            .artist_related_artists(artist_id.as_ref())
-            .await
-            .ok()
-            .unwrap_or_default()
-            .into_iter()
-            .map(std::convert::Into::into)
-            .collect::<Vec<_>>();
-
-        let albums = self
-            .artist_albums(artist_id.as_ref())
-            .await
-            .context("get artist's albums")?;
+        let ((top_tracks, related_artists), albums) = tokio::join!(
+            self.artist_extras(artist_id.as_ref()),
+            self.artist_albums(artist_id.as_ref()),
+        );
+        let albums = albums.context("get artist's albums")?;
 
         Ok(Context::Artist {
             artist,
@@ -1892,6 +2115,93 @@ impl AppClient {
             albums,
             related_artists,
         })
+    }
+
+    /// An artist's top tracks and related artists, empty where they can't be had.
+    ///
+    /// They come from the metadata librespot plays from where it has them: the Web API no
+    /// longer serves either to apps in development mode, so asking it means going through the
+    /// rate limited ncspot client.
+    async fn artist_extras(&self, artist_id: ArtistId<'_>) -> (Vec<Track>, Vec<Artist>) {
+        let (mut top_tracks, mut related_artists) =
+            match self.artist_extras_from_librespot(artist_id.as_ref()).await {
+                Ok(extras) => extras,
+                Err(err) => {
+                    tracing::warn!("Failed to get artist's metadata from librespot: {err:#}");
+                    (Vec::new(), Vec::new())
+                }
+            };
+
+        if top_tracks.is_empty() {
+            #[allow(deprecated)]
+            match self
+                .artist_top_tracks(artist_id.as_ref(), Some(rspotify::model::Market::FromToken))
+                .await
+            {
+                Ok(tracks) => {
+                    top_tracks = tracks
+                        .into_iter()
+                        .filter_map(Track::try_from_full_track)
+                        .collect();
+                }
+                Err(err) => tracing::warn!("Failed to get artist's top tracks: {err:#}"),
+            }
+        }
+        // librespot's metadata has come without related artists of late
+        if related_artists.is_empty() {
+            #[allow(deprecated)]
+            match self.artist_related_artists(artist_id).await {
+                Ok(artists) => {
+                    related_artists = artists.into_iter().map(Into::into).collect();
+                }
+                Err(err) => tracing::warn!("Failed to get related artists: {err:#}"),
+            }
+        }
+
+        (top_tracks, related_artists)
+    }
+
+    async fn artist_extras_from_librespot(
+        &self,
+        artist_id: ArtistId<'_>,
+    ) -> Result<(Vec<Track>, Vec<Artist>)> {
+        use librespot_metadata::Metadata as _;
+
+        let session = self.spotify.session().await;
+        let artist =
+            librespot_metadata::Artist::get(&session, &SpotifyUri::from_uri(&artist_id.uri())?)
+                .await?;
+
+        let related_artists = artist
+            .related
+            .iter()
+            .filter_map(|related| {
+                let uri = related.id.to_uri().ok()?;
+                Some(Artist {
+                    id: ArtistId::from_uri(&uri).ok()?.into_static(),
+                    name: related.name.clone(),
+                })
+            })
+            .collect();
+
+        let top_track_ids = artist
+            .top_tracks
+            .for_country(&session.country())
+            .iter()
+            .filter_map(|uri| Some(TrackId::from_uri(&uri.to_uri().ok()?).ok()?.into_static()))
+            .collect::<Vec<_>>();
+        let top_tracks = if top_track_ids.is_empty() {
+            Vec::new()
+        } else {
+            #[allow(deprecated)]
+            self.tracks(top_track_ids, Some(rspotify::model::Market::FromToken))
+                .await?
+                .into_iter()
+                .filter_map(Track::try_from_full_track)
+                .collect()
+        };
+
+        Ok((top_tracks, related_artists))
     }
 
     /// Get a show context data
@@ -1931,8 +2241,14 @@ impl AppClient {
     where
         T: serde::de::DeserializeOwned + std::fmt::Debug,
     {
-        const PAGE_LIMIT: usize = 50;
         const MAX_PARALLEL: usize = 4;
+        // Spotify answers 400 to a page of more than 10 of an artist's albums from an app in
+        // development mode
+        let page_limit: usize = if base_url.starts_with("artists/") {
+            10
+        } else {
+            50
+        };
 
         let mut all_items = Vec::new();
         let mut offset = 0;
@@ -1944,13 +2260,13 @@ impl AppClient {
         }
 
         while offset < count {
-            n_jobs = std::cmp::min(n_jobs, (count - offset).div_ceil(PAGE_LIMIT));
+            n_jobs = std::cmp::min(n_jobs, (count - offset).div_ceil(page_limit));
 
             let mut futures = Vec::with_capacity(n_jobs);
 
             for i in 0..n_jobs {
-                let current_offset = offset + i * PAGE_LIMIT;
-                let limit_str = PAGE_LIMIT.to_string();
+                let current_offset = offset + i * page_limit;
+                let limit_str = page_limit.to_string();
                 let offset_str = current_offset.to_string();
 
                 futures.push(async move {
@@ -1968,7 +2284,7 @@ impl AppClient {
 
             let mut found_partial_page = false;
             for mut page in results {
-                if page.items.len() < PAGE_LIMIT {
+                if page.items.len() < page_limit {
                     found_partial_page = true;
                 }
                 all_items.append(&mut page.items);
@@ -1978,7 +2294,7 @@ impl AppClient {
                 break;
             }
 
-            offset += n_jobs * PAGE_LIMIT;
+            offset += n_jobs * page_limit;
             // gradually increase the number of parallel jobs, but do not exceed MAX_PARALLEL
             n_jobs = std::cmp::min(n_jobs + 1, MAX_PARALLEL);
         }

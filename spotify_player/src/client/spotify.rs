@@ -50,8 +50,9 @@ impl Spotify {
         }
     }
 
-    pub async fn set_session(&self, session: Session) {
-        *self.session.lock().await = Some(session);
+    /// Use `session` from now on, and return the one it replaces
+    pub async fn set_session(&self, session: Session) -> Option<Session> {
+        self.session.lock().await.replace(session)
     }
 
     pub async fn session(&self) -> Session {
@@ -201,6 +202,15 @@ impl OAuthClient for PkceWebApiClient {
     }
 }
 
+/// GET endpoints Spotify no longer serves to apps in development mode: asking the custom
+/// client first only adds a 403 to every call
+fn is_restricted_get(url: &str) -> bool {
+    url.starts_with("browse/")
+        || url.starts_with("recommendations")
+        || url.ends_with("/top-tracks")
+        || url.ends_with("/related-artists")
+}
+
 /// Spotify Web API client with an optional fallback identity.
 #[derive(Clone, Debug)]
 pub struct WebApiClient {
@@ -253,16 +263,27 @@ impl WebApiClient {
     }
 
     fn is_ncspot_only_get(&self, url: &str) -> bool {
-        self.ncspot_only_get_endpoints
-            .iter()
-            .any(|endpoint| url.starts_with(endpoint))
+        is_restricted_get(url)
+            || self
+                .ncspot_only_get_endpoints
+                .iter()
+                .any(|endpoint| url.starts_with(endpoint))
     }
 
-    fn fallback_status(error: &ClientError) -> Option<reqwest::StatusCode> {
+    /// The status of a failed request that the ncspot client may succeed at
+    fn fallback_status(url: &str, error: &ClientError) -> Option<reqwest::StatusCode> {
         match error {
             ClientError::Http(error) => match error.as_ref() {
                 HttpError::StatusCode(response) if response.status().is_client_error() => {
-                    Some(response.status())
+                    let status = response.status();
+                    // "No active device" and "not allowed right now" come from the player's
+                    // state, not the app, so the rate limited ncspot client gets the same
+                    let player_state_error = url.starts_with("me/player")
+                        && matches!(
+                            status,
+                            reqwest::StatusCode::FORBIDDEN | reqwest::StatusCode::NOT_FOUND
+                        );
+                    (!player_state_error).then_some(status)
                 }
                 HttpError::Client(_) | HttpError::StatusCode(_) => None,
             },
@@ -308,7 +329,7 @@ impl BaseClient for WebApiClient {
         }
 
         match self.primary.api_get(url, payload).await {
-            Err(error) => match (Self::fallback_status(&error), &self.fallback) {
+            Err(error) => match (Self::fallback_status(url, &error), &self.fallback) {
                 (Some(status), Some(fallback)) => {
                     Self::log_fallback("GET", url, status);
                     fallback.api_get(url, payload).await
@@ -321,7 +342,7 @@ impl BaseClient for WebApiClient {
 
     async fn api_post(&self, url: &str, payload: &Value) -> ClientResult<String> {
         match self.primary.api_post(url, payload).await {
-            Err(error) => match (Self::fallback_status(&error), &self.fallback) {
+            Err(error) => match (Self::fallback_status(url, &error), &self.fallback) {
                 (Some(status), Some(fallback)) => {
                     Self::log_fallback("POST", url, status);
                     fallback.api_post(url, payload).await
@@ -334,7 +355,7 @@ impl BaseClient for WebApiClient {
 
     async fn api_put(&self, url: &str, payload: &Value) -> ClientResult<String> {
         match self.primary.api_put(url, payload).await {
-            Err(error) => match (Self::fallback_status(&error), &self.fallback) {
+            Err(error) => match (Self::fallback_status(url, &error), &self.fallback) {
                 (Some(status), Some(fallback)) => {
                     Self::log_fallback("PUT", url, status);
                     fallback.api_put(url, payload).await
@@ -347,7 +368,7 @@ impl BaseClient for WebApiClient {
 
     async fn api_delete(&self, url: &str, payload: &Value) -> ClientResult<String> {
         match self.primary.api_delete(url, payload).await {
-            Err(error) => match (Self::fallback_status(&error), &self.fallback) {
+            Err(error) => match (Self::fallback_status(url, &error), &self.fallback) {
                 (Some(status), Some(fallback)) => {
                     Self::log_fallback("DELETE", url, status);
                     fallback.api_delete(url, payload).await
@@ -544,6 +565,33 @@ mod tests {
                 .unwrap(),
             "fallback"
         );
+    }
+
+    #[tokio::test]
+    async fn player_state_error_does_not_use_fallback() {
+        let primary_server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/v1/me/player/play"))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&primary_server)
+            .await;
+        let fallback_server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&fallback_server)
+            .await;
+
+        let client = WebApiClient::new(
+            client(&primary_server, false).await,
+            Some(client(&fallback_server, true).await),
+        );
+
+        assert!(client
+            .api_put("me/player/play", &serde_json::json!({}))
+            .await
+            .is_err());
     }
 
     #[tokio::test]
